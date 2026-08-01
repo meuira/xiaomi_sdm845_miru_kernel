@@ -6913,6 +6913,10 @@ static int cpu_util_wake(int cpu, struct task_struct *p)
 {
 	unsigned long util, capacity;
 
+	if (system_state < SYSTEM_RUNNING) {
+		return capacity_of(cpu);
+	}
+
 #ifdef CONFIG_SCHED_WALT
 	/*
 	 * WALT does not decay idle tasks in the same manner
