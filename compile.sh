@@ -24,7 +24,7 @@ export PATH="${CLANG_BIN}:${PATH}"
 export ARCH="${ARCH}"
 export SUBARCH="${ARCH}"
 export KBUILD_BUILD_USER=miru
-export KBUILD_BUILD_HOST=archlinux
+export KBUILD_BUILD_HOST=artix
 export KBUILD_COMPILER_STRING="ClangBuiltLinux clang version 23.1.6 (https://github.com/llvm/llvm-project.git 5b10d2d74929eae78912771222c9855af97496f4), ClangBuiltLinux LLD 23.1.6 (https://github.com/llvm/llvm-project.git 5b10d2d74929eae78912771222c9855af97496f4)"
 
 MAKE_ARGS=(
