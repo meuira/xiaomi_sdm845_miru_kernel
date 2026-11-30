@@ -71,7 +71,8 @@ restore_gpu_freq() {
 	echo "Restoring stock GPU clock frequency"
 	git checkout -- "${KERNEL_DIR}" \
 		arch/arm64/boot/dts/qcom/sdm845-v2.dtsi \
-		drivers/clk/qcom/gpucc-sdm845.c 2>/dev/null || true
+		drivers/clk/qcom/gpucc-sdm845.c \
+		drivers/clk/qcom/vdd-level-sdm845.h 2>/dev/null || true
 }
 
 hard_clean() {
