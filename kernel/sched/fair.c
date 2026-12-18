@@ -4973,7 +4973,6 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	 */
 	schedtune_enqueue_task(p, cpu_of(rq));
 #endif
-	bool prefer_idle = schedtune_prefer_idle(p) > 0;
 
 	/*
 	 * Update SchedTune accounting.
