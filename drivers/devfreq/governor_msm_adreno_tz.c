@@ -1,14 +1,6 @@
-/* Copyright (c) 2010-2017, 2019 The Linux Foundation. All rights reserved.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 and
- * only version 2 as published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) 2010-2020, The Linux Foundation. All rights reserved.
  */
 #include <linux/errno.h>
 #include <linux/module.h>
@@ -16,12 +8,12 @@
 #include <linux/math64.h>
 #include <linux/spinlock.h>
 #include <linux/slab.h>
+#include <linux/input.h>
 #include <linux/io.h>
 #include <linux/ftrace.h>
 #include <linux/mm.h>
 #include <linux/msm_adreno_devfreq.h>
 #include <asm/cacheflush.h>
-#include <drm/drm_refresh_rate.h>
 #include <soc/qcom/scm.h>
 #include "governor.h"
 
@@ -59,9 +51,24 @@ static DEFINE_SPINLOCK(suspend_lock);
 
 #define TAG "msm_adreno_tz: "
 
+#if 1
+static unsigned int adrenoboost = 0;
+#endif
+
 static u64 suspend_time;
 static u64 suspend_start;
 static unsigned long acc_total, acc_relative_busy;
+
+static struct devfreq *tz_devfreq_g;
+static struct work_struct boost_work;
+static struct delayed_work unboost_work;
+static bool gpu_boost_running;
+
+static unsigned long boost_freq;
+module_param(boost_freq, ulong, 0644);
+
+static unsigned long boost_duration;
+module_param(boost_duration, ulong, 0644);
 
 /*
  * Returns GPU suspend time in millisecond.
@@ -80,6 +87,31 @@ u64 suspend_time_ms(void)
 	suspend_start = suspend_sampling_time;
 	return time_diff;
 }
+
+#if 1
+static ssize_t adrenoboost_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	size_t count = 0;
+	count += sprintf(buf, "%d\n", adrenoboost);
+
+	return count;
+}
+
+static ssize_t adrenoboost_save(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	int input;
+	sscanf(buf, "%d ", &input);
+	if (input < 0 || input > 4) {
+		adrenoboost = 0;
+	} else {
+		adrenoboost = input;
+	}
+
+	return count;
+}
+#endif
 
 static ssize_t gpu_load_show(struct device *dev,
 		struct device_attribute *attr,
@@ -127,6 +159,11 @@ static ssize_t suspend_time_show(struct device *dev,
 	return snprintf(buf, PAGE_SIZE, "%llu\n", time_diff);
 }
 
+#if 1
+static DEVICE_ATTR(adrenoboost, 0644,
+		adrenoboost_show, adrenoboost_save);
+#endif
+
 static DEVICE_ATTR(gpu_load, 0444, gpu_load_show, NULL);
 
 static DEVICE_ATTR(suspend_time, 0444,
@@ -136,6 +173,9 @@ static DEVICE_ATTR(suspend_time, 0444,
 static const struct device_attribute *adreno_tz_attr_list[] = {
 		&dev_attr_gpu_load,
 		&dev_attr_suspend_time,
+#if 1
+		&dev_attr_adrenoboost,
+#endif
 		NULL
 };
 
@@ -343,11 +383,17 @@ static inline int devfreq_get_freq_level(struct devfreq *devfreq,
 	int lev;
 
 	for (lev = 0; lev < devfreq->profile->max_state; lev++)
-	if (freq == devfreq->profile->freq_table[lev])
-		return lev;
+		if (freq == devfreq->profile->freq_table[lev])
+			return lev;
 
 	return -EINVAL;
 }
+
+#ifdef CONFIG_SIMPLE_GPU_ALGORITHM
+extern int simple_gpu_active;
+extern int simple_gpu_algorithm(int level, int *val,
+				struct devfreq_msm_adreno_tz_data *priv);
+#endif
 
 static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 {
@@ -367,7 +413,19 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 
 	*freq = stats.current_frequency;
 	priv->bin.total_time += stats.total_time;
+#if 1
+	// scale busy time up based on adrenoboost parameter, only if MIN_BUSY exceeded...
+	if ((unsigned int)(priv->bin.busy_time + stats.busy_time) >= MIN_BUSY) {
+		if (adrenoboost)
+			priv->bin.busy_time += stats.busy_time * (1 + (adrenoboost*3)/2);
+		else
+			priv->bin.busy_time += stats.busy_time;
+	} else {
+		priv->bin.busy_time += stats.busy_time;
+	}
+#else
 	priv->bin.busy_time += stats.busy_time;
+#endif
 
 	if (stats.private_data)
 		context_count =  *((int *)stats.private_data);
@@ -392,6 +450,11 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		return level;
 	}
 
+	// idle freq or any non governor drop should move last_level as well, so adrenoboost works on proper leveling
+	if (level != priv->bin.last_level) {
+		priv->bin.last_level = level;
+	}
+
 	/*
 	 * If there is an extended block of busy processing,
 	 * increase frequency.  Otherwise run the normal algorithm.
@@ -400,20 +463,35 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 			priv->bin.busy_time > CEILING) {
 		val = -1 * level;
 	} else {
-		unsigned int refresh_rate = dsi_panel_get_refresh_rate();
 
-		scm_data[0] = level;
-		scm_data[1] = priv->bin.total_time;
-		if (refresh_rate > 60)
-			scm_data[2] = priv->bin.busy_time * refresh_rate / 60;
-		else
+#ifdef CONFIG_SIMPLE_GPU_ALGORITHM
+		if (simple_gpu_active) {
+			simple_gpu_algorithm(level, &val, priv);
+		} else {
+#endif
+			scm_data[0] = level;
+			scm_data[1] = priv->bin.total_time;
 			scm_data[2] = priv->bin.busy_time;
-		scm_data[3] = context_count;
-		__secure_tz_update_entry3(scm_data, sizeof(scm_data),
-					&val, sizeof(val), priv);
+			scm_data[3] = context_count;
+			__secure_tz_update_entry3(scm_data, sizeof(scm_data),
+						&val, sizeof(val), priv);
+#ifdef CONFIG_SIMPLE_GPU_ALGORITHM
+		}
+#endif
 	}
-	priv->bin.total_time = 0;
-	priv->bin.busy_time = 0;
+
+	// AP: Tweak 27 MHz frequency to be used a bit more
+	if ((val == 0) && (level == 7) &&	// (7 = 180 MHz step)
+		((priv->bin.busy_time * 100 / priv->bin.total_time) < 98))
+		val = 1;
+
+	// AP: Tweak not to peak up when we come from 27 MHz and need to ramp up
+	if ((val < -1) && (level == 8))
+		val = -1;
+
+	// AP: In general we do not ramp up more than 2 steps at once
+	if (val < -2)
+		val = -2;
 
 	/*
 	 * If the decision is to move to a different level, make sure the GPU
@@ -424,6 +502,8 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		level = max(level, 0);
 		level = min_t(int, level, devfreq->profile->max_state - 1);
 	}
+	priv->bin.total_time = 0;
+	priv->bin.busy_time = 0;
 
 	*freq = devfreq->profile->freq_table[level];
 	return 0;
@@ -435,11 +515,11 @@ static int tz_start(struct devfreq *devfreq)
 	unsigned int tz_pwrlevels[MSM_ADRENO_MAX_PWRLEVELS + 1];
 	int i, out, ret;
 	unsigned int version;
+	struct msm_adreno_extended_profile *gpu_profile;
 
-	struct msm_adreno_extended_profile *gpu_profile = container_of(
-					(devfreq->profile),
-					struct msm_adreno_extended_profile,
-					profile);
+	gpu_profile = container_of(devfreq->profile,
+			struct msm_adreno_extended_profile,
+			profile);
 
 	/*
 	 * Assuming that we have only one instance of the adreno device
@@ -470,6 +550,10 @@ static int tz_start(struct devfreq *devfreq)
 
 	for (i = 0; adreno_tz_attr_list[i] != NULL; i++)
 		device_create_file(&devfreq->dev, adreno_tz_attr_list[i]);
+
+#if 1
+	priv->bin.last_level = devfreq->profile->max_state - 1;
+#endif
 
 	return 0;
 }
@@ -502,12 +586,18 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 {
 	int result;
 
+	if (!tz_devfreq_g)
+		tz_devfreq_g = devfreq;
+
 	switch (event) {
 	case DEVFREQ_GOV_START:
 		result = tz_start(devfreq);
 		break;
 
 	case DEVFREQ_GOV_STOP:
+		cancel_work_sync(&boost_work);
+		cancel_delayed_work_sync(&unboost_work);
+		tz_devfreq_g = NULL;
 		spin_lock(&suspend_lock);
 		suspend_start = 0;
 		spin_unlock(&suspend_lock);
@@ -541,15 +631,161 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 	return result;
 }
 
-
 static struct devfreq_governor msm_adreno_tz = {
 	.name = "msm-adreno-tz",
 	.get_target_freq = tz_get_target_freq,
 	.event_handler = tz_handler,
 };
 
+static void gpu_update_devfreq(struct devfreq *devfreq)
+{
+	mutex_lock(&devfreq->lock);
+	update_devfreq(devfreq);
+	mutex_unlock(&devfreq->lock);
+}
+
+static void gpu_boost_worker(struct work_struct *work)
+{
+	struct devfreq *devfreq = tz_devfreq_g;
+
+	devfreq->min_freq = boost_freq;
+
+	gpu_update_devfreq(devfreq);
+
+	schedule_delayed_work(&unboost_work, msecs_to_jiffies(boost_duration));
+}
+
+static void gpu_unboost_worker(struct work_struct *work)
+{
+	struct devfreq *devfreq = tz_devfreq_g;
+
+	/* Use lowest frequency */
+	devfreq->min_freq =
+		devfreq->profile->freq_table[devfreq->profile->max_state - 1];
+
+	gpu_update_devfreq(devfreq);
+
+	gpu_boost_running = false;
+}
+
+static void gpu_ib_input_event(struct input_handle *handle,
+		unsigned int type, unsigned int code, int value)
+{
+	bool suspended;
+
+	if (!boost_freq || !boost_duration)
+		return;
+
+	if (!tz_devfreq_g)
+		return;
+
+	spin_lock(&suspend_lock);
+	suspended = suspend_start;
+	spin_unlock(&suspend_lock);
+
+	if (suspended)
+		return;
+
+	if (gpu_boost_running) {
+		if (cancel_delayed_work_sync(&unboost_work)) {
+			schedule_delayed_work(&unboost_work,
+				msecs_to_jiffies(boost_duration));
+			return;
+		}
+	}
+
+	gpu_boost_running = true;
+	queue_work(system_highpri_wq, &boost_work);
+}
+
+static int gpu_ib_input_connect(struct input_handler *handler,
+		struct input_dev *dev, const struct input_device_id *id)
+{
+	struct input_handle *handle;
+	int ret;
+
+	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+	if (!handle)
+		return -ENOMEM;
+
+	handle->dev = dev;
+	handle->handler = handler;
+	handle->name = "gpu_ib_handle";
+
+	ret = input_register_handle(handle);
+	if (ret)
+		goto err2;
+
+	ret = input_open_device(handle);
+	if (ret)
+		goto err1;
+
+	return 0;
+
+err1:
+	input_unregister_handle(handle);
+err2:
+	kfree(handle);
+	return ret;
+}
+
+static void gpu_ib_input_disconnect(struct input_handle *handle)
+{
+	input_close_device(handle);
+	input_unregister_handle(handle);
+	kfree(handle);
+}
+
+static const struct input_device_id gpu_ib_ids[] = {
+	/* multi-touch touchscreen */
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
+			INPUT_DEVICE_ID_MATCH_ABSBIT,
+		.evbit = { BIT_MASK(EV_ABS) },
+		.absbit = { [BIT_WORD(ABS_MT_POSITION_X)] =
+			BIT_MASK(ABS_MT_POSITION_X) |
+			BIT_MASK(ABS_MT_POSITION_Y) },
+	},
+	/* touchpad */
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_KEYBIT |
+			INPUT_DEVICE_ID_MATCH_ABSBIT,
+		.keybit = { [BIT_WORD(BTN_TOUCH)] = BIT_MASK(BTN_TOUCH) },
+		.absbit = { [BIT_WORD(ABS_X)] =
+			BIT_MASK(ABS_X) | BIT_MASK(ABS_Y) },
+	},
+	/* Keypad */
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT,
+		.evbit = { BIT_MASK(EV_KEY) },
+	},
+	{ },
+};
+
+static struct input_handler gpu_ib_input_handler = {
+	.event		= gpu_ib_input_event,
+	.connect	= gpu_ib_input_connect,
+	.disconnect	= gpu_ib_input_disconnect,
+	.name		= "gpu_ib_handler",
+	.id_table	= gpu_ib_ids,
+};
+
+static void gpu_ib_init(void)
+{
+	int ret;
+
+	INIT_WORK(&boost_work, gpu_boost_worker);
+	INIT_DELAYED_WORK(&unboost_work, gpu_unboost_worker);
+
+	ret = input_register_handler(&gpu_ib_input_handler);
+	if (ret)
+		pr_err(TAG "failed to register input handler\n");
+}
+
 static int __init msm_adreno_tz_init(void)
 {
+	gpu_ib_init();
+
 	return devfreq_add_governor(&msm_adreno_tz);
 }
 subsys_initcall(msm_adreno_tz_init);
@@ -560,7 +796,6 @@ static void __exit msm_adreno_tz_exit(void)
 
 	if (ret)
 		pr_err(TAG "failed to remove governor %d\n", ret);
-
 }
 
 module_exit(msm_adreno_tz_exit);
